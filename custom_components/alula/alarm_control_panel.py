@@ -96,16 +96,16 @@ class AlulaAlarmPanel(CoordinatorEntity[AlulaCoordinator], AlarmControlPanelEnti
             _LOGGER.error("Disarm requires a PIN code")
             return
         await self._client.disarm(pin=code)
-        await self.coordinator.async_request_refresh()
+        self.coordinator.async_schedule_alarm_refresh(after_command=True)
 
     async def async_alarm_arm_away(self, code: str | None = None) -> None:
         await self._client.arm("away", pin=code)
-        await self.coordinator.async_request_refresh()
+        self.coordinator.async_schedule_alarm_refresh(after_command=True)
 
     async def async_alarm_arm_home(self, code: str | None = None) -> None:
         await self._client.arm("stay", pin=code)
-        await self.coordinator.async_request_refresh()
+        self.coordinator.async_schedule_alarm_refresh(after_command=True)
 
     async def async_alarm_arm_night(self, code: str | None = None) -> None:
         await self._client.arm("night", pin=code)
-        await self.coordinator.async_request_refresh()
+        self.coordinator.async_schedule_alarm_refresh(after_command=True)

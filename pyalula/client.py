@@ -112,6 +112,7 @@ class AlulaClient:
 
         # Previous keypad armed flag for transition detection
         self._prev_keypad_armed: bool | None = None
+        self._last_partition_status: tuple[str, str | None] | None = None
 
         # Panel metadata from panelDefinition (populated during init)
         self._max_zones: int = 64
@@ -121,7 +122,7 @@ class AlulaClient:
         self._panel_id: str | None = None
         self._partition_panel_ids: set[str] = set()
 
-        # Optional callback fired when keypad indicates an arm state transition
+        # Optional callback fired when the panel indicates an arm state transition.
         self.on_arm_state_change: callable | None = None
 
     @property
@@ -268,6 +269,8 @@ class AlulaClient:
         ws_url = f"{self._ws_url}?access_token={self._access_token}"
         _LOGGER.debug("Connecting Alula WebSocket: %s", self._ws_url)
         self._ws_ready = asyncio.Event()
+        self._prev_keypad_armed = None
+        self._last_partition_status = None
         self._ws = await self._get_session().ws_connect(
             ws_url,
             timeout=aiohttp.ClientWSTimeout(ws_close=WS_CONNECT_TIMEOUT),
@@ -279,22 +282,32 @@ class AlulaClient:
         # Wait for the server's "ready" message before subscribing
         await asyncio.wait_for(self._ws_ready.wait(), timeout=WS_CONNECT_TIMEOUT)
 
-        # Subscribe to device.status, device.helix, and device.keypad
-        for channel in ("device.status", "device.helix", "device.keypad"):
+        partition_panel = self._panel_id in self._partition_panel_ids
+        channels = ("device.status", "device.helix")
+        if not partition_panel:
+            channels += ("device.keypad",)
+        for channel in channels:
             await self._ws_send({
                 "channel": channel,
                 "id": str(uuid.uuid4()),
                 "subscribe": {"deviceId": self._panel_id},
             })
 
-        # Enable virtual keypad push stream (triggers virtualKeypadOutput events)
+        # Partition panels report their status on the Helix channel. The
+        # virtual keypad command is only supported by the legacy panels.
+        if partition_panel:
+            command = "requestMfd"
+            payload = [{"name": "partitionStatus", "indexFirst": 0, "indexLast": 0}]
+        else:
+            command = "virtualKeypadInput"
+            payload = {"enable": True}
         await self._ws_send({
             "channel": WS_CHANNEL,
             "id": str(uuid.uuid4()),
             "send": {
-                "cmdrsp": "virtualKeypadInput",
+                "cmdrsp": command,
                 "deviceId": self._panel_id,
-                "payload": {"enable": True},
+                "payload": payload,
                 "requestId": str(uuid.uuid4()),
             },
         })
@@ -363,10 +376,15 @@ class AlulaClient:
         data = event.get("data", {})
         cmdrsp = data.get("cmdrsp", "")
 
-        # sendMfd: response to requestMfd — payload is a list of named objects
-        if cmdrsp == "sendMfd":
+        # MFD replies and updates carry a list of named objects.
+        if cmdrsp in ("sendMfd", "sendMfdEnhanced"):
             for item in data.get("payload", []):
-                self._ingest_named_payload(item)
+                if isinstance(item, dict) and item.get("name") == "partitionStatus":
+                    if event.get("deviceId") == self._panel_id:
+                        self._ingest_partition_status(item)
+                    continue
+                if cmdrsp == "sendMfd":
+                    self._ingest_named_payload(item)
             return
 
         # virtualKeypadOutput: pushed arm/display state from the panel
@@ -378,6 +396,27 @@ class AlulaClient:
 
         # Fallback: some servers push zone events at the top level (older firmware)
         self._ingest_named_payload(msg.get("payload", {}))
+
+    def _ingest_partition_status(self, item: dict) -> None:
+        """Use partition 1 changes to trigger a fresh REST reading."""
+        entries = item.get("items")
+        if not isinstance(entries, list):
+            return
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("index") != 0:
+                continue
+            value = entry.get("value")
+            if not isinstance(value, dict):
+                continue
+            level = value.get("armingLevelEnum")
+            if level not in ("disarm", "stay", "night", "away"):
+                continue
+            status = (level, value.get("alarmType"))
+            if status != self._last_partition_status:
+                self._last_partition_status = status
+                if self.on_arm_state_change:
+                    self.on_arm_state_change()
+            return
 
     def _ingest_named_payload(self, item: dict) -> None:
         """Parse a single payload entry from a sendMfd response.
