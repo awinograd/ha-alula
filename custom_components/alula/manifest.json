@@ -1,9 +1,11 @@
 {
   "domain": "alula",
   "name": "Alula",
-  "version": "0.1.1",
-  "documentation": "https://github.com/pschorf/ha-alula",
-  "requirements": ["pyalula==0.1.1"],
+  "version": "0.1.2",
+  "documentation": "https://github.com/awinograd/ha-alula",
+  "requirements": [
+    "pyalula @ https://github.com/awinograd/ha-alula/archive/89c8628ed9c7fc2f80ecf4e27f3c23e4e7662530.zip"
+  ],
   "dependencies": [],
   "codeowners": [],
   "iot_class": "cloud_polling",
