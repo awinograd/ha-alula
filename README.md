@@ -2,11 +2,19 @@
 
 A [Home Assistant](https://www.home-assistant.io/) custom integration for [Alula](https://www.alula.com/) security alarm panels (Connect+, Helix, etc.).
 
+## Why this fork
+
+This fork of [pschorf/ha-alula](https://github.com/pschorf/ha-alula) was created for an [Alula Connect-FLX](https://alula.com/products/connect-flx/) security panel. The Alula API identifies the device as `CONNECT-FLX-Z` (program ID `45`). Home Assistant controls partition 1.
+
+- **Arm and disarm.** The panel rejected the upstream `writeMfd` arming request with “Unknown panel data code.” The fork uses Alula Connect’s `partitionArmingLevelChange` command for Stay, Away, Night, and PIN-based Disarm.
+- **Alarm state.** The panel rejected the upstream virtual keypad command. The fork listens for `partitionStatus` changes and reads the alarm state separately from zone discovery. Home Assistant also waits one second after sending an arm or disarm command before reading the alarm state.
+- **Zone sensors.** Zone discovery on this panel remains open. The panel rejects the legacy `zoneConfiguration` request. Alula Connect uses `partitionZoneConfiguration` for this panel family.
+
 ## Features
 
 - **Alarm control panel** entity with arm away, arm home, arm night, and disarm
 - **Binary sensor** entities for each zone (doors, motion, glass break, smoke, CO)
-- Near-instant state updates via WebSocket push events
+- Alarm-state updates triggered by WebSocket events, with REST polling as a fallback
 - PIN code support for disarming
 
 ## Installation
