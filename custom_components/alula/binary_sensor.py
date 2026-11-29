@@ -9,7 +9,7 @@ from homeassistant.components.binary_sensor import (
     BinarySensorEntity,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -44,12 +44,20 @@ async def async_setup_entry(
     """Set up binary sensors for each zone."""
     coordinator: AlulaCoordinator = hass.data[DOMAIN][entry.entry_id][DATA_COORDINATOR]
 
-    # Create entities for current zones; new zones after restart will appear
-    # on the next HA reload (acceptable for v0.1).
-    panel: AlarmPanel = coordinator.data
-    async_add_entities(
-        AlulaZoneSensor(coordinator, zone) for zone in panel.zones
-    )
+    known_zone_ids: set[str] = set()
+
+    @callback
+    def add_new_zones() -> None:
+        entities = []
+        for zone in coordinator.data.zones:
+            if zone.id not in known_zone_ids:
+                known_zone_ids.add(zone.id)
+                entities.append(AlulaZoneSensor(coordinator, zone))
+        if entities:
+            async_add_entities(entities)
+
+    entry.async_on_unload(coordinator.async_add_listener(add_new_zones))
+    add_new_zones()
 
 
 class AlulaZoneSensor(CoordinatorEntity[AlulaCoordinator], BinarySensorEntity):

@@ -69,6 +69,7 @@ _ARM_MODE_MAP: dict[str, int] = {
 # Device program IDs for Connect-XiP, Connect-FLX and Connect+Pro variants.
 _PARTITION_PANEL_PROGRAM_IDS = {"36", "40", "41", "42", "45", "46", "47", "49"}
 _PARTITION_COUNT = 8
+_PARTITION_ZONE_PAYLOADS = {"partitionZoneConfiguration", "zoneStatus", "highestUsedIndexes"}
 
 
 class AlulaAuthError(Exception):
@@ -109,6 +110,7 @@ class AlulaClient:
         # Latest zone data received from WebSocket
         self._zones: dict[str, Zone] = {}  # keyed by zone index string (0-based)
         self._zone_configs: dict[str, dict] = {}  # zone config data keyed by index
+        self._partition_zone_statuses: dict[str, dict] = {}
 
         # Previous keypad armed flag for transition detection
         self._prev_keypad_armed: bool | None = None
@@ -312,17 +314,19 @@ class AlulaClient:
             },
         })
 
-        # Request panel definition and highest used indexes so we know zone count
+        # Partition panels supply the zone count in a standalone index request.
+        zone_metadata = [{"name": "highestUsedIndexes"}]
+        if not partition_panel:
+            zone_metadata.insert(0, {"name": "panelDefinition"})
+        else:
+            self._max_zones = 96
         await self._ws_send({
             "channel": WS_CHANNEL,
             "id": str(uuid.uuid4()),
             "send": {
                 "cmdrsp": "requestMfd",
                 "deviceId": self._panel_id,
-                "payload": [
-                    {"name": "panelDefinition"},
-                    {"name": "highestUsedIndexes"},
-                ],
+                "payload": zone_metadata,
                 "requestId": str(uuid.uuid4()),
             },
         })
@@ -379,11 +383,16 @@ class AlulaClient:
         # MFD replies and updates carry a list of named objects.
         if cmdrsp in ("sendMfd", "sendMfdEnhanced"):
             for item in data.get("payload", []):
-                if isinstance(item, dict) and item.get("name") == "partitionStatus":
+                if not isinstance(item, dict):
+                    continue
+                name = item.get("name")
+                if name == "partitionStatus":
                     if event.get("deviceId") == self._panel_id:
                         self._ingest_partition_status(item)
-                    continue
-                if cmdrsp == "sendMfd":
+                elif name in _PARTITION_ZONE_PAYLOADS and self._panel_id in self._partition_panel_ids:
+                    if event.get("deviceId") == self._panel_id:
+                        self._ingest_named_payload(item)
+                elif cmdrsp == "sendMfd":
                     self._ingest_named_payload(item)
             return
 
@@ -429,7 +438,24 @@ class AlulaClient:
             return
         name = item.get("name", "")
 
-        if name == "zoneConfiguration":
+        if name == "partitionZoneConfiguration" or (
+            name == "zoneStatus" and self._panel_id in self._partition_panel_ids
+        ):
+            cache = (
+                self._zone_configs if name == "partitionZoneConfiguration"
+                else self._partition_zone_statuses
+            )
+            for entry in item.get("items") or []:
+                if not isinstance(entry, dict):
+                    continue
+                index = entry.get("index")
+                value = entry.get("value")
+                if type(index) is int and index >= 0 and isinstance(value, dict):
+                    idx = str(index)
+                    cache[idx] = value
+                    self._update_partition_zone(idx)
+
+        elif name == "zoneConfiguration":
             for entry in item.get("items", []):
                 idx = str(entry.get("index", "?"))
                 cfg = entry.get("value", {})
@@ -484,6 +510,27 @@ class AlulaClient:
             except Exception:
                 pass
 
+    def _update_partition_zone(self, index: str) -> None:
+        """Publish a partition zone once configuration and state have arrived."""
+        config = self._zone_configs.get(index)
+        status = self._partition_zone_statuses.get(index)
+        if not config or config.get("id") in (0, "0"):
+            self._zones.pop(index, None)
+            return
+        if not status:
+            return
+        zone_type = _parse_device_type(config.get("deviceType") or "")
+        if zone_type is ZoneType.OTHER:
+            zone_type = _parse_device_type(config.get("uiType") or "")
+        self._zones[index] = Zone(
+            id=index,
+            name=config.get("zoneName") or config.get("name") or f"Zone {int(index) + 1:02d}",
+            zone_type=zone_type,
+            is_open=bool(status.get("open")),
+            is_bypassed=bool(status.get("bypassed")),
+            raw=status,
+        )
+
     def _update_arm_state_from_keypad(self, kp: dict) -> None:
         """Detect arm-state transitions from virtualKeypadOutput and request a REST refresh.
 
@@ -517,8 +564,7 @@ class AlulaClient:
     async def fetch_zone_statuses(self, device_id: str | None = None) -> list[Zone]:
         """Request zone statuses over WebSocket and return the result.
 
-        Requests zoneConfiguration+zoneStatus in batches of 3 (matching the
-        web app's behaviour) so the panel firmware doesn't drop large responses.
+        Requests configuration and status in batches of 3, matching Alula Connect.
         """
         dev_id = device_id or self._panel_id
         if not dev_id:
@@ -530,14 +576,16 @@ class AlulaClient:
         max_index = self._highest_zone_index if self._highest_zone_index is not None \
             else self._max_zones - 1
 
-        # Send batched requests (3 zones per batch, matching the web app)
+        config_name = (
+            "partitionZoneConfiguration" if dev_id in self._partition_panel_ids else "zoneConfiguration"
+        )
         for first in range(0, max_index + 1, ZONE_BATCH_SIZE):
             last = min(first + ZONE_BATCH_SIZE - 1, max_index)
             inner = {
                 "deviceId": dev_id,
                 "cmdrsp": "requestMfd",
                 "payload": [
-                    {"name": "zoneConfiguration", "indexFirst": first, "indexLast": last},
+                    {"name": config_name, "indexFirst": first, "indexLast": last},
                     {"name": "zoneStatus", "indexFirst": first, "indexLast": last},
                 ],
                 "requestId": str(uuid.uuid4()),

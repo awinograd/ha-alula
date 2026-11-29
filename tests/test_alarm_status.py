@@ -26,6 +26,7 @@ class AlarmStatusTests(IsolatedAsyncioTestCase):
         self.assertEqual(frames[2]["send"]["payload"], [
             {"name": "partitionStatus", "indexFirst": 0, "indexLast": 0},
         ])
+        self.assertEqual(frames[3]["send"]["payload"], [{"name": "highestUsedIndexes"}])
         self.assertFalse(any(
             frame.get("send", {}).get("cmdrsp") == "virtualKeypadInput" for frame in frames
         ))
