@@ -99,13 +99,13 @@ class AlulaAlarmPanel(CoordinatorEntity[AlulaCoordinator], AlarmControlPanelEnti
         await self.coordinator.async_request_refresh()
 
     async def async_alarm_arm_away(self, code: str | None = None) -> None:
-        await self._client.arm("away")
+        await self._client.arm("away", pin=code)
         await self.coordinator.async_request_refresh()
 
     async def async_alarm_arm_home(self, code: str | None = None) -> None:
-        await self._client.arm("stay")
+        await self._client.arm("stay", pin=code)
         await self.coordinator.async_request_refresh()
 
     async def async_alarm_arm_night(self, code: str | None = None) -> None:
-        await self._client.arm("night")
+        await self._client.arm("night", pin=code)
         await self.coordinator.async_request_refresh()

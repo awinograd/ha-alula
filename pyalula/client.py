@@ -13,6 +13,7 @@ import logging
 import time
 import uuid
 from typing import Any
+from urllib.parse import urlencode
 
 import aiohttp
 
@@ -36,6 +37,7 @@ from .const import (
 )
 
 PATH_SELF = "/rest/v1/self"
+PATH_DEVICE_USERS = "/rest/v1/devices/users"
 from .models import AlarmPanel, ArmState, Zone, ZoneType
 
 _LOGGER = logging.getLogger(__name__)
@@ -57,14 +59,16 @@ def _parse_device_type(device_type: str) -> "ZoneType":
     return ZoneType.OTHER
 
 
-# Map public arm mode strings → byte codes the WebSocket expects
+# Byte codes used by the legacy arming command.
 _ARM_MODE_MAP: dict[str, int] = {
-    "disarm": ARM_LEVEL_DISARM,
     "stay": ARM_LEVEL_STAY,
-    "home": ARM_LEVEL_STAY,
     "night": ARM_LEVEL_NIGHT,
     "away": ARM_LEVEL_AWAY,
 }
+
+# Device program IDs for Connect-XiP, Connect-FLX and Connect+Pro variants.
+_PARTITION_PANEL_PROGRAM_IDS = {"36", "40", "41", "42", "45", "46", "47", "49"}
+_PARTITION_COUNT = 8
 
 
 class AlulaAuthError(Exception):
@@ -115,6 +119,7 @@ class AlulaClient:
 
         # Panel id cache (filled after first get_panel_status)
         self._panel_id: str | None = None
+        self._partition_panel_ids: set[str] = set()
 
         # Optional callback fired when keypad indicates an arm state transition
         self.on_arm_state_change: callable | None = None
@@ -230,6 +235,13 @@ class AlulaClient:
         items = data.get("data", [])
         if not items:
             raise AlulaApiError("No panels found on this account")
+
+        self._partition_panel_ids = {
+            str(device["id"])
+            for device in items
+            if str(device.get("attributes", device).get("programId"))
+            in _PARTITION_PANEL_PROGRAM_IDS
+        }
 
         # If caller specified a panel_id, find it; otherwise use the first
         panel_data = next(
@@ -502,40 +514,60 @@ class AlulaClient:
     # WebSocket: arm / disarm
     # ------------------------------------------------------------------
 
-    async def arm(self, mode: str, user_number: int = 0,
+    async def arm(self, mode: str, user_number: int | None = None,
                   silent: bool = False, no_entry_delay: bool = False,
-                  device_id: str | None = None) -> None:
+                  device_id: str | None = None, *,
+                  partition_index: int = 0, pin: str | None = None) -> None:
         """Arm the panel.
 
         :param mode: 'away', 'home'/'stay', or 'night'
-        :param user_number: helix user index (0 = master)
+        :param user_number: panel user index; defaults to the linked user on partition panels
         :param silent: arm without sounding exit beeps
         :param no_entry_delay: bypass entry delay
+        :param partition_index: zero-based target partition on partition panels
+        :param pin: user PIN for a partition panel that requires a PIN to arm
         """
-        level = _ARM_MODE_MAP.get(mode.lower())
+        mode = mode.lower()
+        if mode == "home":
+            mode = "stay"
+        level = _ARM_MODE_MAP.get(mode)
         if level is None:
             raise ValueError(
                 f"Invalid arm mode {mode!r}. Use: away, stay/home, night"
             )
-        await self._send_arming_level(
-            level, user_number, silent, no_entry_delay, device_id
-        )
+        dev_id = self._arming_device_id(device_id)
+        if dev_id in self._partition_panel_ids:
+            await self._send_partition_arming_level(
+                dev_id, mode, partition_index, silent, no_entry_delay,
+                user_number=user_number, pin=pin,
+            )
+        else:
+            await self._send_arming_level(
+                level, 0 if user_number is None else user_number,
+                silent, no_entry_delay, dev_id,
+            )
 
     async def disarm(self, pin: str | list[str],
                      silent: bool = False, no_entry_delay: bool = False,
-                     device_id: str | None = None) -> None:
+                     device_id: str | None = None, *,
+                     partition_index: int = 0) -> None:
         """Disarm the panel.
 
         :param pin: user PIN code as a string ('1234') or list of digit strings (['1','2','3','4'])
+        :param partition_index: zero-based target partition on partition panels
         """
-        dev_id = device_id or self._panel_id
-        if not dev_id:
-            raise AlulaApiError("Panel ID unknown — call get_panel_status() first")
+        dev_id = self._arming_device_id(device_id)
+        if not pin:
+            raise ValueError("Disarm requires a numeric PIN")
+        if dev_id in self._partition_panel_ids:
+            await self._send_partition_arming_level(
+                dev_id, "disarm", partition_index, silent, no_entry_delay,
+                pin=pin,
+            )
+            return
 
+        pin_digits = self._pin_digits(pin)
         await self._ensure_ws()
-
-        pin_digits = list(pin) if isinstance(pin, str) else [str(d) for d in pin]
-
         inner = {
             "deviceId": dev_id,
             "cmdrsp": "changeArmingLevelUsingCode",
@@ -551,18 +583,77 @@ class AlulaClient:
         await self._ws_send(msg)
         _LOGGER.debug("Sent changeArmingLevelUsingCode (disarm) to panel %s", dev_id)
 
+    def _arming_device_id(self, device_id: str | None) -> str:
+        dev_id = device_id or self._panel_id
+        if not dev_id:
+            raise AlulaApiError("Panel ID unknown — call get_panel_status() first")
+        return dev_id
+
+    @staticmethod
+    def _pin_digits(pin: str | list[str]) -> list[str]:
+        digits = [str(digit) for digit in pin]
+        if not digits or any(len(digit) != 1 or digit not in "0123456789" for digit in digits):
+            raise ValueError("The panel PIN must contain only ASCII digits")
+        return digits
+
+    async def _get_panel_user_number(self, device_id: str) -> int:
+        user_id = self._user_id or await self._fetch_user_id()
+        if not user_id:
+            raise AlulaApiError("Cannot identify the Alula account for arming")
+        query = urlencode({"filter[deviceId]": device_id, "filter[userId]": user_id})
+        data = await self._get(f"{self._base_url}{PATH_DEVICE_USERS}?{query}")
+        for link in data.get("data", []):
+            attrs = link.get("attributes", link)
+            index = attrs.get("panelUserIndex")
+            if type(index) is int and index >= 0:
+                return index
+        raise AlulaApiError("The Alula account is not linked to a user on this panel")
+
+    async def _send_partition_arming_level(
+        self, device_id: str, level: str, partition_index: int,
+        silent: bool, no_entry_delay: bool, *,
+        user_number: int | None = None, pin: str | list[str] | None = None,
+    ) -> None:
+        if type(partition_index) is not int or not 0 <= partition_index < _PARTITION_COUNT:
+            raise ValueError("Partition index must be between 0 and 7")
+
+        partitions = [False] * _PARTITION_COUNT
+        partitions[partition_index] = True
+        payload: dict[str, Any] = {
+            "armingLevel": level,
+            "partitions": partitions,
+            "armSilent": silent,
+            "noEntryDelay": no_entry_delay,
+            "forceArm": False,
+        }
+        if pin is not None:
+            payload.update(authType="pin", pin=self._pin_digits(pin))
+        else:
+            if user_number is None:
+                await self._maybe_refresh_token()
+                user_number = await self._get_panel_user_number(device_id)
+            payload.update(authType="user", userNumber=user_number)
+
+        await self._ensure_ws()
+        await self._ws_send({
+            "channel": WS_CHANNEL,
+            "id": str(uuid.uuid4()),
+            "send": {
+                "deviceId": device_id,
+                "cmdrsp": "partitionArmingLevelChange",
+                "payload": payload,
+                "requestId": str(uuid.uuid4()),
+            },
+        })
+
     async def _send_arming_level(
         self,
         level: int,
         user_number: int,
         silent: bool,
         no_entry_delay: bool,
-        device_id: str | None,
+        dev_id: str,
     ) -> None:
-        dev_id = device_id or self._panel_id
-        if not dev_id:
-            raise AlulaApiError("Panel ID unknown — call get_panel_status() first")
-
         await self._ensure_ws()
 
         inner = {
@@ -613,7 +704,14 @@ class AlulaClient:
     async def _ws_send(self, msg: dict) -> None:
         if self._ws is None or self._ws.closed:
             raise AlulaApiError("WebSocket not connected")
-        _LOGGER.debug("WS >>>: %s", msg)
+        send = msg.get("send", {})
+        payload = send.get("payload")
+        if isinstance(payload, dict) and "pin" in payload:
+            _LOGGER.debug("WS >>>: %s", {**msg, "send": {
+                **send, "payload": {**payload, "pin": "[redacted]"},
+            }})
+        else:
+            _LOGGER.debug("WS >>>: %s", msg)
         await self._ws.send_json(msg)
 
     @staticmethod
