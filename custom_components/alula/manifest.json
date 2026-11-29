@@ -1,10 +1,10 @@
 {
   "domain": "alula",
   "name": "Alula",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "documentation": "https://github.com/awinograd/ha-alula",
   "requirements": [
-    "pyalula @ https://github.com/awinograd/ha-alula/archive/6dc74e9f261242e87f9355c7277d3bf2849233b3.zip"
+    "pyalula @ https://github.com/awinograd/ha-alula/archive/3ba393c8de66d730f13baef5b7a54d81c451e776.zip"
   ],
   "dependencies": [],
   "codeowners": [],

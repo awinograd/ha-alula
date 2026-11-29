@@ -8,7 +8,7 @@ This fork of [pschorf/ha-alula](https://github.com/pschorf/ha-alula) was created
 
 - **Arm and disarm.** The panel rejected the upstream `writeMfd` arming request with “Unknown panel data code.” The fork uses Alula Connect’s `partitionArmingLevelChange` command for Stay, Away, Night, and PIN-based Disarm.
 - **Alarm state.** The panel rejected the upstream virtual keypad command. The fork listens for `partitionStatus` changes and reads the alarm state separately from zone discovery. Home Assistant also waits one second after sending an arm or disarm command before reading the alarm state.
-- **Zone sensors.** The panel rejects the legacy `zoneConfiguration` request. The fork combines Alula Connect's `partitionZoneConfiguration` and `zoneStatus` responses to discover configured zones and expose them as binary sensors.
+- **Zone sensors.** The panel rejects the legacy `zoneConfiguration` request. The fork combines Alula Connect's `partitionZoneConfiguration` and `zoneStatus` responses. It imports enrolled, active zones and keeps their bypass state visible.
 
 ## Features
 
