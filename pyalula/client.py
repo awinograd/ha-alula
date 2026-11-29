@@ -514,7 +514,11 @@ class AlulaClient:
         """Publish a partition zone once configuration and state have arrived."""
         config = self._zone_configs.get(index)
         status = self._partition_zone_statuses.get(index)
-        if not config or config.get("id") in (0, "0"):
+        if not config or config.get("id") in (None, "", 0, "0") or config.get("zoneInactive"):
+            self._zones.pop(index, None)
+            return
+        partitions = config.get("partitions")
+        if isinstance(partitions, list) and not any(partitions):
             self._zones.pop(index, None)
             return
         if not status:

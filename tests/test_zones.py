@@ -61,6 +61,30 @@ class ZoneDiscoveryTests(IsolatedAsyncioTestCase):
         await self.feed("partitionZoneConfiguration", items=[{"index": 0, "value": {"id": 0}}])
         self.assertNotIn("0", self.client._zones)
 
+    async def test_only_enrolled_active_assigned_zones_are_imported(self):
+        self.client._partition_panel_ids.add("panel")
+        configs = [
+            {"id": 123, "partitions": [True, False]},
+            {"id": 456, "zoneInactive": True, "partitions": [True, False]},
+            {"id": 789, "partitions": [False, False]},
+            {"zoneName": "Unused slot"},
+            {"id": 321, "partitions": [False, True]},
+        ]
+        await self.feed("partitionZoneConfiguration", items=[
+            {"index": index, "value": config} for index, config in enumerate(configs)
+        ])
+        await self.feed("zoneStatus", items=[
+            {"index": index, "value": {"open": False, "bypassed": True}}
+            for index in range(len(configs))
+        ])
+        self.assertEqual(set(self.client._zones), {"0", "4"})
+        self.assertTrue(self.client._zones["0"].is_bypassed)
+
+        await self.feed("partitionZoneConfiguration", items=[
+            {"index": 0, "value": {"id": 123, "zoneInactive": True}},
+        ])
+        self.assertEqual(set(self.client._zones), {"4"})
+
     async def feed(self, name, *, command="sendMfdEnhanced", device_id="panel", **body):
         await self.client._handle_ws_message({"event": {
             "deviceId": device_id,
